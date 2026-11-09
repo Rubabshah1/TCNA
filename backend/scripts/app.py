@@ -204,6 +204,125 @@ def get_cosmic_somatic_genes():
     return {"genes": {row.pop("ensembl_id"): row for row in rows}, "count": len(rows)}
 
 
+# --- A Catalog of Noise Mutations in Cancer ----------------------------------
+# Reads gene_cv_catalog (built once by compute_noise_catalog.py): the raw CV of
+# every gene per cancer type, for tumor and normal samples.
+#   mode=noise    every gene, ranked by raw CV ("noise-wise")
+#   mode=somatic  only COSMIC somatic genes (cosmic_genes), with COSMIC details
+CATALOG_MISSING = (
+    "The noise catalog has not been built in this database. "
+    "Run backend/scripts/compute_noise_catalog.py first."
+)
+CATALOG_SORTS = {
+    "cv_tumor": "cv_tumor",
+    "cv_normal": "cv_normal",
+    "log2fc": "log2fc",
+    "gene": "g.gene_symbol",
+}
+
+
+@app.get("/api/noise-catalog/cancer-types")
+def get_catalog_cancer_types():
+    """Cancer types (TCGA projects) present in the noise catalog."""
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT ct.tcga_code, s.name AS site_name
+                FROM cancer_types ct
+                LEFT JOIN sites s ON s.id = ct.site_id
+                WHERE ct.id IN (SELECT DISTINCT cancer_type_id FROM gene_cv_catalog)
+                ORDER BY s.name, ct.tcga_code
+            """)
+            return {"cancer_types": cur.fetchall()}
+    except pymysql.MySQLError as e:
+        if is_missing_somatic_list(e):
+            raise HTTPException(503, CATALOG_MISSING)
+        raise
+
+
+@app.get("/api/noise-catalog")
+def get_noise_catalog(
+    mode: str = Query("noise", description="noise (all genes) or somatic (COSMIC)"),
+    norm: str = Query("tpm", description="tpm, fpkm, or fpkm_uq"),
+    cancer_type: Optional[str] = Query(None, description="TCGA code, e.g. TCGA-BRCA; omit for all"),
+    search: Optional[str] = Query(None, description="gene symbol prefix"),
+    min_mean: float = Query(0, ge=0, description="hide genes whose mean tumor expression is below this"),
+    sort: str = Query("cv_tumor", description="cv_tumor, cv_normal, log2fc, or gene"),
+    order: str = Query("desc", description="desc or asc"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """One row per gene and cancer type: raw CV in tumor and normal samples."""
+    if mode not in ("noise", "somatic"):
+        raise HTTPException(400, "mode must be noise or somatic")
+    if norm not in ("tpm", "fpkm", "fpkm_uq"):
+        raise HTTPException(400, "Invalid normalization")
+    if sort not in CATALOG_SORTS:
+        raise HTTPException(400, f"sort must be one of: {', '.join(CATALOG_SORTS)}")
+    if order not in ("asc", "desc"):
+        raise HTTPException(400, "order must be asc or desc")
+
+    somatic = mode == "somatic"
+    joins = "JOIN genes g ON g.id = t.gene_id JOIN cancer_types ct ON ct.id = t.cancer_type_id"
+    if somatic:
+        joins += " JOIN cosmic_genes c ON c.tcna_gene_id = t.gene_id"
+    where = "t.sample_type = 'tumor'"
+    params: list = []
+    if cancer_type:
+        where += " AND ct.tcga_code = %s"
+        params.append(cancer_type)
+    if search:
+        where += " AND g.gene_symbol LIKE %s"
+        params.append(search.strip().replace("%", "").replace("_", r"\_") + "%")
+    if min_mean > 0:
+        # Raw CV is very large for barely expressed genes; this hides them.
+        where += f" AND t.mean_{norm} >= %s"
+        params.append(min_mean)
+
+    cosmic_columns = (
+        ", c.gene_symbol AS cosmic_symbol, c.role_in_cancer, c.tier, c.germline,"
+        " c.chromosome, c.grch37_start, c.grch37_stop, c.grch38_start, c.grch38_stop"
+        if somatic else ""
+    )
+    # Rows without a value for the sort column (e.g. no normal samples) go last.
+    sort_column = CATALOG_SORTS[sort]
+    order_by = f"({sort_column} IS NULL), {sort_column} {order.upper()}, g.gene_symbol"
+
+    query = f"""
+        SELECT g.gene_symbol, g.ensembl_id, ct.tcga_code, s.name AS site_name,
+               t.n_samples AS n_tumor, t.mean_{norm} AS mean_tumor, t.cv_{norm} AS cv_tumor,
+               n.n_samples AS n_normal, n.mean_{norm} AS mean_normal, n.cv_{norm} AS cv_normal,
+               CASE WHEN t.cv_{norm} > 0 AND n.cv_{norm} > 0
+                    THEN LOG2(t.cv_{norm} / n.cv_{norm}) END AS log2fc
+               {cosmic_columns}
+        FROM gene_cv_catalog t
+        {joins}
+        LEFT JOIN sites s ON s.id = ct.site_id
+        LEFT JOIN gene_cv_catalog n
+               ON n.cancer_type_id = t.cancer_type_id AND n.sample_type = 'normal'
+              AND n.gene_id = t.gene_id
+        WHERE {where}
+        ORDER BY {order_by}
+        LIMIT %s OFFSET %s
+    """
+    count_query = f"SELECT COUNT(*) AS total FROM gene_cv_catalog t {joins} WHERE {where}"
+
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(count_query, params)
+            total = cur.fetchone()["total"]
+            cur.execute(query, params + [limit, offset])
+            rows = cur.fetchall()
+    except pymysql.MySQLError as e:
+        if is_missing_somatic_list(e):
+            catalog_missing = "gene_cv_catalog" in str(e) or not somatic
+            raise HTTPException(503, CATALOG_MISSING if catalog_missing else SOMATIC_LIST_MISSING)
+        raise
+    return {"rows": rows, "total": total, "mode": mode, "norm": norm}
+
+
 @app.get("/api/gene_IDs")
 def get_all_genes(
     gene_set: str = Query("all", description="all, somatic, or non_somatic (COSMIC)")
