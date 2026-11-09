@@ -17,6 +17,7 @@ import NotFound from "./pages/NotFound";
 import UploadAnalysis from "./pages/useUpload";
 import UploadResults from "./pages/UploadResults";
 import GlobalNoiseAnalysis from "./pages/GlobalNoiseAnalysis";
+import { GeneSetProvider } from "@/lib/geneSet";
 
 
 const queryClient = new QueryClient();
@@ -24,6 +25,7 @@ const queryClient = new QueryClient();
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
+      <GeneSetProvider>
       <TooltipProvider>
         <Toaster />
         <Sonner />
@@ -43,6 +45,7 @@ function App() {
           </Routes>
         </BrowserRouter>
       </TooltipProvider>
+      </GeneSetProvider>
     </QueryClientProvider>
   );
 }

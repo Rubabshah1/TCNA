@@ -150,13 +150,78 @@ def get_ensembl_id(gene: str):
             return {"ensembl_id": row["ensembl_id"]}
         return {"ensembl_id": None}
 
+# --- COSMIC somatic gene filter ---------------------------------------------
+# The front-page toggle sends gene_set = all | somatic | non_somatic.
+# "somatic" means genes in the COSMIC Cancer Gene Census with SOMATIC = y,
+# loaded into cosmic_genes by populate_somatic_genes.py (tcna_gene_id links
+# each one to genes.id). "all" leaves every query exactly as it was before.
+GENE_SETS = ("all", "somatic", "non_somatic")
+SOMATIC_GENE_IDS_SQL = "SELECT tcna_gene_id FROM cosmic_genes WHERE tcna_gene_id IS NOT NULL"
+
+
+def gene_set_condition(gene_set: str, gene_id_column: str) -> str:
+    """SQL condition (starting with AND) that keeps only genes in gene_set."""
+    if gene_set not in GENE_SETS:
+        raise HTTPException(400, f"gene_set must be one of: {', '.join(GENE_SETS)}")
+    if gene_set == "somatic":
+        return f" AND {gene_id_column} IN ({SOMATIC_GENE_IDS_SQL})"
+    if gene_set == "non_somatic":
+        return f" AND {gene_id_column} NOT IN ({SOMATIC_GENE_IDS_SQL})"
+    return ""
+
+
+SOMATIC_LIST_MISSING = (
+    "The COSMIC somatic gene list is not loaded in this database. "
+    "Run backend/scripts/populate_somatic_genes.py first."
+)
+# MySQL/MariaDB error codes for "table doesn't exist" and "unknown column".
+MISSING_TABLE_OR_COLUMN = (1146, 1054)
+
+
+def is_missing_somatic_list(error: pymysql.MySQLError) -> bool:
+    return bool(error.args) and error.args[0] in MISSING_TABLE_OR_COLUMN
+
+
+@app.get("/api/cosmic-somatic-genes")
+def get_cosmic_somatic_genes():
+    """COSMIC details for every somatic gene that exists in TCNA, keyed by Ensembl ID."""
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT g.ensembl_id, g.gene_symbol, c.gene_symbol AS cosmic_symbol,
+                       c.germline, c.tier, c.role_in_cancer, c.chromosome,
+                       c.grch37_start, c.grch37_stop, c.grch38_start, c.grch38_stop
+                FROM cosmic_genes c
+                JOIN genes g ON g.id = c.tcna_gene_id
+                ORDER BY g.gene_symbol
+            """)
+            rows = cur.fetchall()
+    except pymysql.MySQLError as e:
+        if is_missing_somatic_list(e):
+            raise HTTPException(503, SOMATIC_LIST_MISSING)
+        raise
+    return {"genes": {row.pop("ensembl_id"): row for row in rows}, "count": len(rows)}
+
+
 @app.get("/api/gene_IDs")
-def get_all_genes():
-    """Fetch all genes with their Ensembl IDs."""
-    with get_connection() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT gene_symbol, ensembl_id FROM genes WHERE ensembl_id IS NOT NULL ORDER BY gene_symbol")
-        rows = cur.fetchall()
+def get_all_genes(
+    gene_set: str = Query("all", description="all, somatic, or non_somatic (COSMIC)")
+):
+    """Fetch all genes with their Ensembl IDs, optionally limited to a gene set."""
+    condition = gene_set_condition(gene_set, "id")
+    try:
+        with get_connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT gene_symbol, ensembl_id FROM genes WHERE ensembl_id IS NOT NULL"
+                f"{condition} ORDER BY gene_symbol"
+            )
+            rows = cur.fetchall()
+    except pymysql.MySQLError as e:
+        if gene_set != "all" and is_missing_somatic_list(e):
+            raise HTTPException(503, SOMATIC_LIST_MISSING)
+        raise
 
     gene_map: dict[str, list[str]] = {}
     for row in rows:

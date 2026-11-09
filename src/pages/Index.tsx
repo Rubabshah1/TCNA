@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { Dna, Upload, ArrowRight, Globe, FileText, Beaker } from "lucide-react";
 import Header from "@/components/header";
 import Footer from "@/components/footer";
+import GeneSetToggle from "@/components/GeneSetToggle";
 
 const Index = () => {
   return (
@@ -47,6 +48,8 @@ const Index = () => {
             
             </Link>
           </div>
+
+          <GeneSetToggle />
         </div>
       </section>
 
